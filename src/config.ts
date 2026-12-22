@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export interface AgentConfig {
   id: string;
@@ -24,10 +26,18 @@ export interface PolicyConfig {
   };
 }
 
+// Resolve bundled configuration relative to this module, not process.cwd().
+// This keeps the globally linked CLI usable from any project workspace.
+const configDirectory = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "config"
+);
+
 export const agents = JSON.parse(
-  readFileSync("config/agents.json", "utf8")
+  readFileSync(join(configDirectory, "agents.json"), "utf8")
 ) as { defaultAgent: string; agents: AgentConfig[] };
 
 export const policies = JSON.parse(
-  readFileSync("config/policies.json", "utf8")
+  readFileSync(join(configDirectory, "policies.json"), "utf8")
 ) as PolicyConfig;
