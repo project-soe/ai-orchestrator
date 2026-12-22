@@ -1,0 +1,12 @@
+{
+  "failoverMode": "confirm",
+  "routingPriority": "api-first",
+  "recoveryMode": "next-task",
+  "maxAgentSwitchesPerTask": 2,
+  "checkpointBeforeSwitch": true,
+  "singleWriterPerWorkspace": true,
+  "providerGateway": {
+    "name": "FreeLLMAPI",
+    "baseUrl": "http://127.0.0.1:3001"
+  }
+}

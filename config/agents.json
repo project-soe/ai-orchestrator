@@ -1,0 +1,41 @@
+{
+  "defaultAgent": "claude",
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "command": "claude",
+      "enabled": true,
+      "authModes": ["gateway", "subscription"],
+      "preferredAuthMode": "gateway",
+      "priority": 1
+    },
+    {
+      "id": "codex",
+      "name": "OpenAI Codex",
+      "command": "codex",
+      "enabled": true,
+      "authModes": ["gateway", "subscription"],
+      "preferredAuthMode": "subscription",
+      "priority": 2
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini CLI",
+      "command": "gemini",
+      "enabled": false,
+      "authModes": ["subscription"],
+      "preferredAuthMode": "subscription",
+      "priority": 3
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "command": "opencode",
+      "enabled": false,
+      "authModes": ["gateway", "subscription"],
+      "preferredAuthMode": "gateway",
+      "priority": 4
+    }
+  ]
+}
