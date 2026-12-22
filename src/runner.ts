@@ -17,6 +17,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { db } from "./database.js";
+import {
+  prepareFailover,
+  finalizeFailover
+} from "./failover.js";
 
 type Failure = "quota" | "transient" | "auth" | "unknown" | null;
 
@@ -104,7 +108,7 @@ async function runProcess(
   prompt: string,
   workspace: string
 ): Promise<{ code: number; output: string; failure: Failure }> {
-  console.log(`\\nStarting ${agentId} in ${workspace}\\n`);
+  console.log(`\nStarting ${agentId} in ${workspace}\n`);
 
   if (agentId === "codex") {
     try {
@@ -159,6 +163,7 @@ async function runProcess(
 }
 
 function saveCheckpoint(
+  database: typeof db,
   taskId: string,
   workspace: string,
   prompt: string,
@@ -177,16 +182,29 @@ function saveCheckpoint(
     recentOutput: output.slice(-12000)
   };
 
-  db.prepare(`
-    UPDATE tasks
-    SET checkpoint = ?, active_agent = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(JSON.stringify(checkpoint), agentId, taskId);
+  database.exec("BEGIN IMMEDIATE");
 
-  db.prepare(`
-    INSERT INTO agent_events (task_id, agent_id, event, details)
-    VALUES (?, ?, 'checkpoint_saved', ?)
-  `).run(taskId, agentId, JSON.stringify(git));
+  try {
+    const update = database.prepare(`
+      UPDATE tasks
+      SET checkpoint = ?, active_agent = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'running' AND active_agent = ?
+    `).run(JSON.stringify(checkpoint), agentId, taskId, agentId);
+
+    if (Number(update.changes) !== 1) {
+      throw new Error("Task state changed; checkpoint was not saved.");
+    }
+
+    database.prepare(`
+      INSERT INTO agent_events (task_id, agent_id, event, details)
+      VALUES (?, ?, 'checkpoint_saved', ?)
+    `).run(taskId, agentId, JSON.stringify(git));
+
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
 
   console.log("\nCheckpoint saved.");
   console.log("Git branch:", git.branch);
@@ -195,15 +213,9 @@ function saveCheckpoint(
 }
 
 async function askApproval(
-  taskId: string,
   fromAgent: string,
   toAgent: string
 ): Promise<boolean> {
-  db.prepare(`
-    INSERT INTO approvals (task_id, from_agent, to_agent, status)
-    VALUES (?, ?, ?, 'pending')
-  `).run(taskId, fromAgent, toAgent);
-
   const rl = createInterface({ input: stdin, output: stdout });
 
   try {
@@ -212,20 +224,34 @@ async function askApproval(
       `Pindah ke ${toAgent}? [y/N] `
     );
 
-    const approved = ["y", "yes"].includes(answer.trim().toLowerCase());
-
-    db.prepare(`
-      UPDATE approvals SET status = ?
-      WHERE task_id = ? AND to_agent = ? AND status = 'pending'
-    `).run(approved ? "approved" : "rejected", taskId, toAgent);
-
-    return approved;
+    return ["y", "yes"].includes(answer.trim().toLowerCase());
   } finally {
     rl.close();
   }
 }
 
-async function runTaskUnlocked(workspaceInput: string, prompt: string) {
+
+export type RunnerDependencies = {
+  database: typeof db;
+  agentConfig: typeof agents;
+  policyConfig: typeof policies;
+  executeAgent: typeof runProcess;
+  requestApproval: typeof askApproval;
+};
+
+const productionDependencies: RunnerDependencies = {
+  database: db,
+  agentConfig: agents,
+  policyConfig: policies,
+  executeAgent: runProcess,
+  requestApproval: askApproval
+};
+
+async function runTaskUnlocked(
+  workspaceInput: string,
+  prompt: string,
+  dependencies: RunnerDependencies = productionDependencies
+) {
   const workspace = resolve(workspaceInput);
 
   if (!existsSync(workspace)) {
@@ -233,34 +259,37 @@ async function runTaskUnlocked(workspaceInput: string, prompt: string) {
   }
 
   const taskId = randomUUID();
-  const candidates = [...agents.agents]
+  const candidates = [...dependencies.agentConfig.agents]
     .filter((agent) => agent.enabled)
     .sort((a, b) => a.priority - b.priority);
 
   const primary = candidates.find(
-    (agent) => agent.id === agents.defaultAgent
+    (agent) => agent.id === dependencies.agentConfig.defaultAgent
   );
 
   if (!primary) {
     throw new Error("Default agent is not enabled.");
   }
 
-  db.prepare(`
+  dependencies.database.prepare(`
     INSERT INTO tasks (id, workspace, prompt, status, active_agent)
     VALUES (?, ?, ?, 'running', ?)
   `).run(taskId, workspace, prompt, primary.id);
 
   let current = primary;
+  let activePrompt = prompt;
+  let switches = 0;
 
   while (true) {
-    db.prepare(`
+    dependencies.database.prepare(`
       INSERT INTO agent_events (task_id, agent_id, event)
       VALUES (?, ?, 'started')
     `).run(taskId, current.id);
 
-    const result = await runProcess(current.id, prompt, workspace);
+    const result = await dependencies.executeAgent(current.id, activePrompt, workspace);
 
     saveCheckpoint(
+      dependencies.database,
       taskId,
       workspace,
       prompt,
@@ -269,17 +298,22 @@ async function runTaskUnlocked(workspaceInput: string, prompt: string) {
     );
 
     if (result.code === 0) {
-      db.prepare(`
+      const completion = dependencies.database.prepare(`
         UPDATE tasks SET status = 'completed',
-        updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run(taskId);
+        updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'running' AND active_agent = ?
+      `).run(taskId, current.id);
+
+      if (Number(completion.changes) !== 1) {
+        throw new Error("Task state changed; completion was rejected.");
+      }
 
       console.log("\nTask completed.");
       console.log("Task ID:", taskId);
       return;
     }
 
-    db.prepare(`
+    dependencies.database.prepare(`
       INSERT INTO agent_events (task_id, agent_id, event, details)
       VALUES (?, ?, 'failed', ?)
     `).run(taskId, current.id, JSON.stringify({
@@ -288,10 +322,15 @@ async function runTaskUnlocked(workspaceInput: string, prompt: string) {
     }));
 
     if (result.failure !== "quota") {
-      db.prepare(`
+      const attention = dependencies.database.prepare(`
         UPDATE tasks SET status = 'needs_attention',
-        updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run(taskId);
+        updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'running' AND active_agent = ?
+      `).run(taskId, current.id);
+
+      if (Number(attention.changes) !== 1) {
+        throw new Error("Task state changed; needs_attention transition was rejected.");
+      }
 
       console.log("\nTask needs attention.");
       console.log("Failure classification:", result.failure ?? "unclassified");
@@ -301,15 +340,90 @@ async function runTaskUnlocked(workspaceInput: string, prompt: string) {
     }
 
     if (result.failure === "quota") {
-      db.prepare(`
-        UPDATE tasks SET status = 'quota_exhausted',
-        updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run(taskId);
+      const replacement = dependencies.agentConfig.agents.find(
+        (agent) =>
+          agent.enabled &&
+          agent.id === "codex" &&
+          agent.id !== current.id &&
+          agent.authModes.includes("subscription")
+      );
 
-      console.log("\nGateway quota detected.");
-      console.log("Subscription failover belum diaktifkan.");
+      if (!replacement || switches >= dependencies.policyConfig.maxAgentSwitchesPerTask) {
+        const exhausted = dependencies.database.prepare(`
+          UPDATE tasks SET status = 'quota_exhausted',
+          updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'running' AND active_agent = ?
+        `).run(taskId, current.id);
+
+        if (Number(exhausted.changes) !== 1) {
+          throw new Error("Task state changed; quota_exhausted transition was rejected.");
+        }
+
+        console.log("\nQuota exhausted; no eligible replacement agent.");
+        console.log("Checkpoint preserved:", taskId);
+        return;
+      }
+
+      const decision = await prepareFailover(dependencies.database, {
+        taskId,
+        fromAgent: current.id,
+        toAgent: replacement.id,
+        mode: dependencies.policyConfig.failoverMode,
+        checkpointRequired: dependencies.policyConfig.checkpointBeforeSwitch,
+        askApproval: () => dependencies.requestApproval(current.id, replacement.id)
+      });
+
+      if (!decision.approved) {
+        if (decision.reason === "checkpoint_missing") {
+          console.log("\nFailover dibatalkan: checkpoint tidak tersedia.");
+        } else if (decision.reason === "checkpoint_invalid") {
+          console.log("\nFailover dibatalkan: checkpoint tidak valid.");
+        } else {
+          console.log("\nFailover rejected. Checkpoint preserved:", taskId);
+        }
+
+        console.log("Task ID:", taskId);
+        return;
+      }
+
+      const checkpoint = decision.checkpoint;
+
+      activePrompt = [
+        "Continue an existing coding task in this workspace.",
+        "Inspect git status and git diff before editing.",
+        "Never reset, revert, delete, discard, or overwrite existing changes.",
+        "Preserve all existing work.",
+        "",
+        "ORIGINAL TASK:",
+        prompt,
+        "",
+        "CHECKPOINT:",
+        JSON.stringify(checkpoint, null, 2),
+        "",
+        "Continue the task and run relevant tests."
+      ].join("\n");
+
+      const previousAgent = current.id;
+      const nextSwitchCount = switches + 1;
+
+      if (!decision.approvalId) {
+        throw new Error("Failover approval ID is missing; agent switch cancelled.");
+      }
+
+      finalizeFailover(dependencies.database, {
+        taskId,
+        fromAgent: previousAgent,
+        toAgent: replacement.id,
+        approvalId: decision.approvalId,
+        switchCount: nextSwitchCount
+      });
+
+      current = replacement;
+      switches = nextSwitchCount;
+
+      console.log(`\nFailover approved: ${previousAgent} -> ${current.id}`);
       console.log("Checkpoint preserved:", taskId);
-      return;
+      continue;
     }
 
   }
@@ -321,6 +435,15 @@ async function runTaskUnlocked(workspaceInput: string, prompt: string) {
  * Lock files are intentionally not auto-stolen when stale; manual inspection
  * is safer than accidentally allowing two writers.
  */
+
+export async function runTaskWithDependencies(
+  workspace: string,
+  prompt: string,
+  dependencies: RunnerDependencies
+) {
+  return runTaskUnlocked(workspace, prompt, dependencies);
+}
+
 export async function runTask(
   workspaceInput: string,
   prompt: string

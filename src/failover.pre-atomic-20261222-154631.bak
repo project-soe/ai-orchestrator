@@ -1,0 +1,112 @@
+export interface FailoverDatabase {
+  prepare(sql: string): {
+    get(...params: any[]): any;
+    run(...params: any[]): any;
+  };
+}
+
+export interface FailoverInput {
+  taskId: string;
+  fromAgent: string;
+  toAgent: string;
+  mode: "confirm" | "automatic";
+  checkpointRequired: boolean;
+  askApproval?: () => Promise<boolean>;
+}
+
+export interface FailoverResult {
+  approved: boolean;
+  checkpoint: unknown;
+  reason?: "checkpoint_missing" | "checkpoint_invalid" | "rejected";
+}
+
+export async function prepareFailover(
+  db: FailoverDatabase,
+  input: FailoverInput
+): Promise<FailoverResult> {
+  const row = db.prepare(
+    "SELECT checkpoint FROM tasks WHERE id = ?"
+  ).get(input.taskId) as { checkpoint?: string } | undefined;
+
+  if (input.checkpointRequired && !row?.checkpoint) {
+    db.prepare(`
+      UPDATE tasks SET status = 'needs_attention',
+      updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(input.taskId);
+
+    return {
+      approved: false,
+      checkpoint: null,
+      reason: "checkpoint_missing"
+    };
+  }
+
+  let checkpoint: unknown = null;
+
+  try {
+    checkpoint = row?.checkpoint
+      ? JSON.parse(row.checkpoint)
+      : null;
+  } catch {
+    if (input.checkpointRequired) {
+      db.prepare(`
+        UPDATE tasks SET status = 'needs_attention',
+        updated_at = CURRENT_TIMESTAMP WHERE id = ?
+      `).run(input.taskId);
+
+      return {
+        approved: false,
+        checkpoint: null,
+        reason: "checkpoint_invalid"
+      };
+    }
+
+    checkpoint = row?.checkpoint ?? null;
+  }
+
+  let approved: boolean;
+
+  if (input.mode === "automatic") {
+    db.prepare(`
+      INSERT INTO approvals (task_id, from_agent, to_agent, status)
+      VALUES (?, ?, ?, 'approved')
+    `).run(input.taskId, input.fromAgent, input.toAgent);
+
+    approved = true;
+  } else {
+    if (!input.askApproval) {
+      throw new Error("Approval callback is required in confirm mode.");
+    }
+
+    db.prepare(`
+      INSERT INTO approvals (task_id, from_agent, to_agent, status)
+      VALUES (?, ?, ?, 'pending')
+    `).run(input.taskId, input.fromAgent, input.toAgent);
+
+    approved = await input.askApproval();
+
+    db.prepare(`
+      UPDATE approvals SET status = ?
+      WHERE task_id = ? AND to_agent = ? AND status = 'pending'
+    `).run(
+      approved ? "approved" : "rejected",
+      input.taskId,
+      input.toAgent
+    );
+  }
+
+  if (!approved) {
+    db.prepare(`
+      UPDATE tasks SET status = 'quota_exhausted',
+      updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(input.taskId);
+
+    return {
+      approved: false,
+      checkpoint,
+      reason: "rejected"
+    };
+  }
+
+  return { approved: true, checkpoint };
+}

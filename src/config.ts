@@ -7,6 +7,7 @@ export interface AgentConfig {
   enabled: boolean;
   authModes: string[];
   preferredAuthMode: string;
+  model?: string;
   priority: number;
 }
 

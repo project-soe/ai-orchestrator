@@ -8,6 +8,7 @@
       "enabled": true,
       "authModes": ["gateway", "subscription"],
       "preferredAuthMode": "gateway",
+      "model": "claude-sonnet-4-5",
       "priority": 1
     },
     {

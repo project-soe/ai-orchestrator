@@ -1,0 +1,198 @@
+export interface FailoverDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    get(...params: any[]): any;
+    run(...params: any[]): any;
+  };
+}
+
+export interface FailoverInput {
+  taskId: string;
+  fromAgent: string;
+  toAgent: string;
+  mode: "confirm" | "automatic";
+  checkpointRequired: boolean;
+  askApproval?: () => Promise<boolean>;
+}
+
+export interface FailoverResult {
+  approved: boolean;
+  checkpoint: unknown;
+  reason?: "checkpoint_missing" | "checkpoint_invalid" | "rejected";
+}
+
+export async function prepareFailover(
+  db: FailoverDatabase,
+  input: FailoverInput
+): Promise<FailoverResult> {
+  const row = db.prepare(
+    "SELECT checkpoint FROM tasks WHERE id = ?"
+  ).get(input.taskId) as { checkpoint?: string } | undefined;
+
+  if (input.checkpointRequired && !row?.checkpoint) {
+    db.prepare(`
+      UPDATE tasks SET status = 'needs_attention',
+      updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(input.taskId);
+
+    return {
+      approved: false,
+      checkpoint: null,
+      reason: "checkpoint_missing"
+    };
+  }
+
+  let checkpoint: unknown = null;
+
+  try {
+    checkpoint = row?.checkpoint
+      ? JSON.parse(row.checkpoint)
+      : null;
+  } catch {
+    if (input.checkpointRequired) {
+      db.prepare(`
+        UPDATE tasks SET status = 'needs_attention',
+        updated_at = CURRENT_TIMESTAMP WHERE id = ?
+      `).run(input.taskId);
+
+      return {
+        approved: false,
+        checkpoint: null,
+        reason: "checkpoint_invalid"
+      };
+    }
+
+    checkpoint = row?.checkpoint ?? null;
+  }
+
+  if (
+    input.mode === "confirm" &&
+    !input.askApproval
+  ) {
+    throw new Error("Approval callback is required in confirm mode.");
+  }
+
+  db.prepare(`
+    INSERT INTO approvals (task_id, from_agent, to_agent, status)
+    VALUES (?, ?, ?, 'pending')
+  `).run(input.taskId, input.fromAgent, input.toAgent);
+
+  let approved = true;
+
+  if (input.mode === "confirm") {
+    try {
+      approved = await input.askApproval!();
+    } catch (error) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.prepare(`
+          UPDATE approvals SET status = 'rejected'
+          WHERE task_id = ? AND to_agent = ? AND status = 'pending'
+        `).run(input.taskId, input.toAgent);
+
+        db.prepare(`
+          UPDATE tasks SET status = 'needs_attention',
+          updated_at = CURRENT_TIMESTAMP WHERE id = ?
+        `).run(input.taskId);
+
+        db.exec("COMMIT");
+      } catch (transactionError) {
+        db.exec("ROLLBACK");
+        throw transactionError;
+      }
+
+      throw error;
+    }
+  }
+
+  if (!approved) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(`
+        UPDATE approvals SET status = 'rejected'
+        WHERE task_id = ? AND to_agent = ? AND status = 'pending'
+      `).run(input.taskId, input.toAgent);
+
+      db.prepare(`
+        UPDATE tasks SET status = 'quota_exhausted',
+        updated_at = CURRENT_TIMESTAMP WHERE id = ?
+      `).run(input.taskId);
+
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+
+    return {
+      approved: false,
+      checkpoint,
+      reason: "rejected"
+    };
+  }
+
+  // Approval remains pending until finalizeFailover commits the switch.
+  return { approved: true, checkpoint };
+}
+
+export interface FinalizeFailoverInput {
+  taskId: string;
+  fromAgent: string;
+  toAgent: string;
+  switchCount: number;
+}
+
+export function finalizeFailover(
+  db: FailoverDatabase,
+  input: FinalizeFailoverInput
+): void {
+  db.exec("BEGIN IMMEDIATE");
+
+  try {
+    const approval = db.prepare(`
+      UPDATE approvals SET status = 'approved'
+      WHERE task_id = ?
+        AND from_agent = ?
+        AND to_agent = ?
+        AND status = 'pending'
+    `).run(
+      input.taskId,
+      input.fromAgent,
+      input.toAgent
+    );
+
+    if (approval.changes !== 1) {
+      throw new Error("Pending failover approval not found.");
+    }
+
+    const task = db.prepare(`
+      UPDATE tasks
+      SET active_agent = ?,
+          status = 'running',
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(input.toAgent, input.taskId);
+
+    if (task.changes !== 1) {
+      throw new Error("Task not found during failover finalization.");
+    }
+
+    db.prepare(`
+      INSERT INTO agent_events (task_id, agent_id, event, details)
+      VALUES (?, ?, 'failover_approved', ?)
+    `).run(
+      input.taskId,
+      input.toAgent,
+      JSON.stringify({
+        fromAgent: input.fromAgent,
+        toAgent: input.toAgent,
+        switchCount: input.switchCount
+      })
+    );
+
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
