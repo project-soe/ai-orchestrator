@@ -67,20 +67,21 @@ function gatewayEnvironment(): NodeJS.ProcessEnv {
 
 export function runClaudeGateway(
   prompt: string,
-  workspace: string
+  workspace: string,
+  model?: string
 ): Promise<{ code: number; output: string }> {
   return new Promise((resolvePromise, reject) => {
+    const args = ["launch"];
+
+    if (model) {
+      args.push("--model", model);
+    }
+
+    args.push("--", "-p", prompt, "--output-format", "text");
+
     const child = spawn(
       process.execPath,
-      [
-        launcherPath,
-        "launch",
-        "--",
-        "-p",
-        prompt,
-        "--output-format",
-        "text"
-      ],
+      [launcherPath, ...args],
       {
         cwd: workspace,
         env: gatewayEnvironment(),
@@ -121,6 +122,74 @@ export function runClaudeGateway(
         code: code ?? 1,
         output
       });
+    });
+  });
+}
+
+
+/**
+ * Run Codex using its own ChatGPT subscription authentication.
+ * Deliberately does not inherit FreeLLMAPI or Anthropic credentials.
+ */
+export function runCodexSubscription(
+  prompt: string,
+  workspace: string
+): Promise<{ code: number; output: string }> {
+  return new Promise((resolvePromise) => {
+    const safe: NodeJS.ProcessEnv = {};
+
+    for (const name of [
+      "PATH", "HOME", "TMPDIR", "TMP", "TEMP",
+      "TERM", "LANG", "LC_ALL"
+    ]) {
+      if (process.env[name]) safe[name] = process.env[name];
+    }
+
+    const child = spawn(
+      "codex",
+      [
+        "exec",
+        "--sandbox", "workspace-write",
+        "-C", workspace,
+        prompt
+      ],
+      {
+        cwd: workspace,
+        env: safe,
+        stdio: ["ignore", "pipe", "pipe"]
+      }
+    );
+
+    let output = "";
+    let settled = false;
+
+    const finish = (result: { code: number; output: string }) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(result);
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      const value = chunk.toString();
+      output = (output + value).slice(-50000);
+      process.stdout.write(value);
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      const value = chunk.toString();
+      output = (output + value).slice(-50000);
+      process.stderr.write(value);
+    });
+
+    child.on("error", (error) => {
+      finish({
+        code: 127,
+        output: output + `\nCodex process error: ${error.message}`
+      });
+    });
+
+    child.on("close", (code) => {
+      finish({ code: code ?? 1, output });
     });
   });
 }

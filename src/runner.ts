@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { agents, policies } from "./config.js";
-import { runClaudeGateway } from "./gateway.js";
+import { runClaudeGateway, runCodexSubscription } from "./gateway.js";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -106,16 +106,40 @@ async function runProcess(
 ): Promise<{ code: number; output: string; failure: Failure }> {
   console.log(`\\nStarting ${agentId} in ${workspace}\\n`);
 
+  if (agentId === "codex") {
+    try {
+      const result = await runCodexSubscription(prompt, workspace);
+      return {
+        ...result,
+        failure: classify(result.output)
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        code: 127,
+        output: `Codex startup error: ${message}`,
+        failure: "unknown"
+      };
+    }
+  }
+
   if (agentId !== "claude") {
     return {
       code: 126,
-      output: "Subscription runner is not enabled yet.",
+      output: `Subscription runner is not enabled for ${agentId}.`,
       failure: "unknown"
     };
   }
 
   try {
-    const result = await runClaudeGateway(prompt, workspace);
+    const agentConfig = agents.agents.find(
+      (agent) => agent.id === agentId
+    );
+    const result = await runClaudeGateway(
+      prompt,
+      workspace,
+      agentConfig?.model
+    );
 
     return {
       ...result,
