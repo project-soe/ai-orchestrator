@@ -1,8 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const databasePath = resolve("data/orchestrator.db");
+// Keep the application database next to the installed package rather than
+// creating a different database in whichever workspace the CLI is launched.
+const applicationDirectory = join(
+  dirname(fileURLToPath(import.meta.url)),
+  ".."
+);
+const databasePath = join(applicationDirectory, "data", "orchestrator.db");
 mkdirSync(dirname(databasePath), { recursive: true });
 
 export const db = new DatabaseSync(databasePath);
