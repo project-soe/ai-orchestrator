@@ -481,7 +481,7 @@ test("prepare failover: task state tidak cocok, approval tidak dibuat", async ()
 });
 
 
-test("approval lifecycle guard: approval bukan pending, task tidak berubah saat rejection", async () => {
+test("approval lifecycle guard: approval yang sudah berubah tidak dapat ditolak ulang", async () => {
   const ctx = setup();
 
   try {
@@ -490,26 +490,24 @@ test("approval lifecycle guard: approval bukan pending, task tidak berubah saat 
       WHERE id = 'task-1'
     `).run(JSON.stringify({ prompt: "approval lifecycle test" }));
 
-    const result = await prepareFailover(ctx.db, {
-      taskId: "task-1",
-      fromAgent: "claude",
-      toAgent: "codex",
-      mode: "confirm",
-      checkpointRequired: true,
-      askApproval: async () => {
-        ctx.db.prepare(`
-          INSERT INTO approvals (task_id, from_agent, to_agent, status)
-          VALUES ('task-1', 'claude', 'codex', 'approved')
-        `).run();
+    await assert.rejects(
+      prepareFailover(ctx.db, {
+        taskId: "task-1",
+        fromAgent: "claude",
+        toAgent: "codex",
+        mode: "confirm",
+        checkpointRequired: true,
+        askApproval: async () => {
+          ctx.db.prepare(`
+            UPDATE approvals SET status = 'approved'
+            WHERE task_id = 'task-1' AND status = 'pending'
+          `).run();
 
-        ctx.db.prepare(`
-          UPDATE approvals SET status = 'approved'
-          WHERE task_id = 'task-1' AND status = 'pending'
-        `).run();
-
-        return false;
-      }
-    });
+          return false;
+        }
+      }),
+      /Pending failover approval not found/
+    );
 
     const task = ctx.db.prepare(`
       SELECT status, active_agent FROM tasks WHERE id = 'task-1'
@@ -520,7 +518,6 @@ test("approval lifecycle guard: approval bukan pending, task tidak berubah saat 
       ORDER BY id
     `).all() as Array<{ status: string }>;
 
-    assert.equal(result.approved, false);
     assert.equal(task.status, "running");
     assert.equal(task.active_agent, "claude");
     assert.equal(approvals.length, 1);
