@@ -54,19 +54,21 @@ function gitInfo(workspace: string) {
   }
 }
 
-function classify(output: string): Failure {
+export function classifyFailure(output: string): Failure {
   const value = output.toLowerCase();
 
+  // Provider gateways often return a generic HTTP 429 together with
+  // human-readable free-tier/key-pause messages rather than "quota exceeded".
   if (
-    /rate.?limit|quota.?exceeded|usage.?limit|billing.?limit|out of.*credits|insufficient.*credits|capacity.*limit|you.ve reached.*limit|weekly limit|monthly limit/.test(value)
+    /\\b429\\b|too many requests|rate.?limit|quota.?exceeded|usage.?limit|billing.?limit|out of.*credits|insufficient.*credits|capacity.*limit|you.ve reached.*limit|weekly limit|monthly limit|free.?tier.*limit|free.?limits?|keys?[^\\n]{0,100}paused[^\\n]{0,100}(?:limit|quota)|paused[^\\n]{0,100}provider free limits?/.test(value)
   ) return "quota";
 
   if (
-    /invalid api key|unauthorized|authentication failed|permission denied|invalid.*credential/.test(value)
+    /invalid api key|unauthorized|authentication failed|permission denied|invalid.*credential|\\b401\\b|\\b403\\b/.test(value)
   ) return "auth";
 
   if (
-    /econnreset|econnrefused|etimedout|network error|service unavailable|502 bad gateway|503 service unavailable|504 gateway timeout/.test(value)
+    /econnreset|econnrefused|etimedout|network error|service unavailable|502 bad gateway|503 service unavailable|504 gateway timeout|\\b502\\b|\\b503\\b|\\b504\\b/.test(value)
   ) return "transient";
 
   return null;
@@ -115,7 +117,7 @@ async function runProcess(
       const result = await runCodexSubscription(prompt, workspace);
       return {
         ...result,
-        failure: classify(result.output)
+        failure: classifyFailure(result.output)
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
