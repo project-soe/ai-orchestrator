@@ -113,7 +113,7 @@ export function runClaudeGateway(
     child.on("error", (error) => {
       finish({
         code: 127,
-        output: output + `\nGateway process error: ${error.message}`
+        output: output + `\\nGateway process error: ${error.message}`
       });
     });
 
@@ -130,6 +130,11 @@ export function runClaudeGateway(
 /**
  * Run Codex using its own ChatGPT subscription authentication.
  * Deliberately does not inherit FreeLLMAPI or Anthropic credentials.
+ *
+ * The user explicitly opted into full access for this local proot runner.
+ * This disables Codex's sandbox and approval prompts: the agent can access
+ * files and network resources beyond the workspace. Use only in a trusted,
+ * user-controlled environment.
  */
 export function runCodexSubscription(
   prompt: string,
@@ -149,7 +154,7 @@ export function runCodexSubscription(
       "codex",
       [
         "exec",
-        "--sandbox", "workspace-write",
+        "--dangerously-bypass-approvals-and-sandbox",
         "-C", workspace,
         prompt
       ],
@@ -184,7 +189,7 @@ export function runCodexSubscription(
     child.on("error", (error) => {
       finish({
         code: 127,
-        output: output + `\nCodex process error: ${error.message}`
+        output: output + `\\nCodex process error: ${error.message}`
       });
     });
 
