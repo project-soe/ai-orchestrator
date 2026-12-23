@@ -1,4 +1,4 @@
-export type Failure = "quota" | "transient" | "auth" | "unknown" | null;
+export type Failure = "quota" | "transient" | "auth" | "permission" | "unknown" | null;
 
 /**
  * Normalize provider and CLI error output into the failure categories used
@@ -6,6 +6,13 @@ export type Failure = "quota" | "transient" | "auth" | "unknown" | null;
  */
 export function classifyFailure(output: string): Failure {
   const value = output.toLowerCase();
+
+  // A Codex approval/sandbox rejection is an execution-policy problem, not
+  // evidence that the provider quota was exhausted. Check it before broad
+  // quota patterns because mixed logs may contain unrelated HTTP status text.
+  if (
+    /approval policy is never|reject command|cannot ask for escalated permissions|sandbox.{0,80}(?:unavailable|unsupported|not supported)|(?:unavailable|unsupported|not supported).{0,80}sandbox/.test(value)
+  ) return "permission";
 
   // FreeLLMAPI may return HTTP 429 with free-tier key-pause wording instead
   // of the conventional "quota exceeded" phrase.
