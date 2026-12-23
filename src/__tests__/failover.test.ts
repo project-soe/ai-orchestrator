@@ -572,7 +572,7 @@ test("approval lifecycle guard: callback error dan approval bukan pending, task 
 });
 
 
-import { classifyFailure } from "../runner.js";
+import { classifyFailure } from "../failure-classifier.js";
 
 test("classifier: FreeLLMAPI paused free-tier keys dikenali sebagai quota", () => {
   assert.equal(
