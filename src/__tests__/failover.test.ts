@@ -570,3 +570,23 @@ test("approval lifecycle guard: callback error dan approval bukan pending, task 
     ctx.cleanup();
   }
 });
+
+
+import { classifyFailure } from "../failure-classifier.js";
+
+test("classifier: FreeLLMAPI paused free-tier keys dikenali sebagai quota", () => {
+  assert.equal(
+    classifyFailure("API Error: Request rejected (429) · 2 keys are paused by provider free limits, and the first comes back in about 1 minute."),
+    "quota"
+  );
+});
+
+test("classifier: variasi HTTP 429 dan rate limit dikenali sebagai quota", () => {
+  assert.equal(classifyFailure("HTTP 429 Too Many Requests"), "quota");
+  assert.equal(classifyFailure("provider rate limit exceeded"), "quota");
+});
+
+test("classifier: auth dan gangguan jaringan tidak dianggap quota", () => {
+  assert.equal(classifyFailure("HTTP 401 invalid API key"), "auth");
+  assert.equal(classifyFailure("connect ECONNREFUSED 127.0.0.1:3001"), "transient");
+});

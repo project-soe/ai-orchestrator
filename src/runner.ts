@@ -22,7 +22,7 @@ import {
   finalizeFailover
 } from "./failover.js";
 
-type Failure = "quota" | "transient" | "auth" | "unknown" | null;
+import { classifyFailure, type Failure } from "./failure-classifier.js";
 
 function gitInfo(workspace: string) {
   try {
@@ -52,24 +52,6 @@ function gitInfo(workspace: string) {
       diff: ""
     };
   }
-}
-
-function classify(output: string): Failure {
-  const value = output.toLowerCase();
-
-  if (
-    /rate.?limit|quota.?exceeded|usage.?limit|billing.?limit|out of.*credits|insufficient.*credits|capacity.*limit|you.ve reached.*limit|weekly limit|monthly limit/.test(value)
-  ) return "quota";
-
-  if (
-    /invalid api key|unauthorized|authentication failed|permission denied|invalid.*credential/.test(value)
-  ) return "auth";
-
-  if (
-    /econnreset|econnrefused|etimedout|network error|service unavailable|502 bad gateway|503 service unavailable|504 gateway timeout/.test(value)
-  ) return "transient";
-
-  return null;
 }
 
 function commandFor(agentId: string, prompt: string) {
@@ -115,7 +97,7 @@ async function runProcess(
       const result = await runCodexSubscription(prompt, workspace);
       return {
         ...result,
-        failure: classify(result.output)
+        failure: classifyFailure(result.output)
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -147,7 +129,7 @@ async function runProcess(
 
     return {
       ...result,
-      failure: classify(result.output)
+      failure: classifyFailure(result.output)
     };
   } catch (error) {
     const message = error instanceof Error
