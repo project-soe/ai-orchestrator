@@ -149,7 +149,9 @@ export function runCodexSubscription(
       "codex",
       [
         "exec",
-        "--sandbox", "workspace-write",
+        // Codex sandboxing is incompatible with proot/Termux (exec exits 182).
+        // The user explicitly approved full-access Codex execution for this environment.
+        "--dangerously-bypass-approvals-and-sandbox",
         "-C", workspace,
         prompt
       ],
