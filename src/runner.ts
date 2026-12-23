@@ -149,7 +149,7 @@ async function runProcess(
 
     return {
       ...result,
-      failure: classify(result.output)
+      failure: classifyFailure(result.output)
     };
   } catch (error) {
     const message = error instanceof Error
