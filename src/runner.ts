@@ -22,7 +22,7 @@ import {
   finalizeFailover
 } from "./failover.js";
 
-type Failure = "quota" | "transient" | "auth" | "unknown" | null;
+import { classifyFailure, type Failure } from "./failure-classifier.js";
 
 function gitInfo(workspace: string) {
   try {
